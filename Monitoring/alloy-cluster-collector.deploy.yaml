@@ -157,9 +157,9 @@ data:
     prometheus.scrape "kube_apiserver" {
       targets = [
         { 
-          "__address__" = "{{.cluster.public_dns}}:6443", 
-          "cluster" = "{{ .cluster.name }}", 
-          region  = "{{ .cluster.region }}",
+          "__address__" = "${Cluster_FQDN}:6443",
+          "cluster" = "${Cluster_NAME}",
+          region  = "${Cluster_REGION}",
         },
       ]
 

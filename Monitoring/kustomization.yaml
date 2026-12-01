@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - alloy-cluster-collector.deploy.yaml
+  - alloy-nodecollector.helmrelease.yaml
+  - kube-state-metrics.helmrelease.yaml

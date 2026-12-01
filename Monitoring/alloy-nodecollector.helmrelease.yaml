@@ -1,0 +1,538 @@
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: grafana
+  namespace: kube-monitoring
+spec:
+  interval: 24h
+  provider: generic
+  url: https://grafana.github.io/helm-charts
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-node-collector-kubehub-helmvalue
+  namespace: kube-monitoring
+  labels:
+    reconcile.fluxcd.io/watch: Enabled
+data:
+  values.yaml: |
+    
+    controller:
+      type: daemonset
+      hostNetwork: true # for kubelet request to work.
+      dnsPolicy: ClusterFirstWithHostNet
+      volumes:
+        extra:
+        - name: mtls-cert
+          secret:
+            secretName: alloy-cert
+        - name: var-log-journal
+          hostPath:
+            path: /var/log/journal
+            type: Directory
+        - name: machine-id
+          hostPath:
+            path: /etc/machine-id
+            type: File
+        - name: host-root
+          hostPath:
+            path: /
+        - name: host-proc
+          hostPath:
+            path: /proc
+        - name: host-sys
+          hostPath:
+            path: /sys
+    serviceAccount:
+      create: true
+    
+    rbac:
+      create: true
+    
+    alloy:
+      mounts:
+        varlog: true
+        dockercontainers: true
+        extra: 
+        - name: mtls-cert
+          mountPath: /etc/alloy/clientcerts
+          readOnly: true
+        - name: var-log-journal
+          mountPath: /var/log/journal
+          readOnly: true
+        - name: machine-id
+          mountPath: /etc/machine-id
+          readOnly: true
+        - name: host-root
+          mountPath: /host/root
+          readOnly: true
+        - name: host-proc
+          mountPath: /host/proc
+          readOnly: true
+        - name: host-sys
+          mountPath: /host/sys
+          readOnly: true
+      configMap:
+        content: |
+          logging {
+            level  = "info"
+            format = "json"
+          }
+          livedebugging {
+            enabled = false
+          }
+    
+          discovery.kubelet "all_pods" {
+            refresh_interval  = "60s"
+            bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+            url               = "https://127.0.0.1:10250"
+            tls_config {
+              ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+              insecure_skip_verify = false
+            }
+          }
+    
+          discovery.relabel "metrics_pods" {
+            targets = discovery.kubelet.all_pods.targets
+    
+            // Keep pods opted in through either annotation:
+            // metrics.kubehub.io/enabled: "true"
+            // prometheus.io/scrape: "true"
+            rule {
+              source_labels = [
+                "__meta_kubernetes_pod_annotation_metrics_kubehub_io_enabled",
+                "__meta_kubernetes_pod_annotation_prometheus_io_scrape",
+              ]
+              regex  = "true;.*|.*;true"
+              action = "keep"
+            }
+    
+            // prometheus.io/path -> scrape path
+            rule {
+              source_labels = ["__meta_kubernetes_pod_annotation_prometheus_io_path"]
+              regex         = "(.+)"
+              target_label  = "__metrics_path__"
+              replacement   = "$1"
+              action        = "replace"
+            }
+    
+            // prometheus.io/port -> scrape the explicitly specified port
+            rule {
+              source_labels = [
+                "__meta_kubernetes_pod_ip",
+                "__meta_kubernetes_pod_annotation_prometheus_io_port",
+              ]
+              regex        = "(.+);([0-9]+)"
+              target_label = "__address__"
+              replacement  = "$1:$2"
+              action       = "replace"
+            }
+    
+            rule {
+              target_label = "region"
+              replacement  = "${Cluster_REGION}"
+            }
+    
+            rule {
+              target_label = "cluster"
+              replacement  = "${Cluster_NAME}"
+            }
+    
+            // Kubernetes identity
+            rule {
+              source_labels = ["__meta_kubernetes_namespace"]
+              target_label  = "namespace"
+            }
+    
+            rule {
+              source_labels = ["__meta_kubernetes_pod_name"]
+              target_label  = "pod"
+            }
+    
+            rule {
+              source_labels = ["__meta_kubernetes_pod_container_name"]
+              target_label  = "container"
+            }
+    
+            rule {
+              source_labels = ["__meta_kubernetes_pod_node_name"]
+              target_label  = "node"
+            }
+    
+            // Standard Kubernetes application labels
+            rule {
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+              target_label  = "app"
+            }
+    
+            rule {
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]
+              target_label  = "component"
+            }
+    
+            rule {
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_instance"]
+              target_label  = "instance_name"
+            }
+    
+            rule {
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_managed_by"]
+              target_label  = "managed_by"
+            }
+          }
+    
+          prometheus.scrape "scrape_pods" {
+            targets         = discovery.relabel.metrics_pods.output
+            scrape_interval = "30s"
+            forward_to      = [prometheus.remote_write.mimir.receiver]
+            job_name        = "pod-metrics"
+          }
+    
+          prometheus.scrape "kubelet_metrics" {
+            targets = [
+              {
+                "__address__"      = "127.0.0.1:10250",
+                "__scheme__"       = "https",
+                "__metrics_path__" = "/metrics",
+                "job"              = "kubelet-metrics",
+                "node"             = env("HOSTNAME"),
+                "cluster"          = "${Cluster_NAME}",
+              },
+              {
+                "__address__"      = "127.0.0.1:10250",
+                "__scheme__"       = "https",
+                "__metrics_path__" = "/metrics/cadvisor",
+                "job"              = "cadvisor-metrics",
+                "node"             = env("HOSTNAME"),
+                "cluster"          = "${Cluster_NAME}",
+              },
+            ]
+    
+            scrape_interval = "30s"
+            forward_to      = [prometheus.remote_write.mimir.receiver]
+    
+            tls_config {
+              ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+              insecure_skip_verify = false
+            }
+    
+            bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+          }
+    
+          prometheus.exporter.self "alloy" {}
+    
+          discovery.relabel "alloy" {
+            targets = prometheus.exporter.self.alloy.targets
+    
+            rule {
+              target_label = "cluster"
+              replacement  = "${Cluster_NAME}"
+            }
+    
+            rule {
+              target_label = "node"
+              replacement  = env("HOSTNAME")
+            }
+          }
+    
+          prometheus.scrape "alloy" {
+            targets    = discovery.relabel.alloy.output
+            forward_to = [prometheus.remote_write.mimir.receiver]
+            job_name   = "alloy_metrics"
+          }
+    
+          prometheus.exporter.unix "filesystem" {
+            rootfs_path = "/host/root"
+            procfs_path = "/host/proc"
+            sysfs_path  = "/host/sys"
+    
+            filesystem {
+              fs_types_exclude = "^(autofs|binfmt_misc|bpf|cgroup|cgroup2|configfs|debugfs|devpts|devtmpfs|fusectl|fuse.lxcfs|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tmpfs|tracefs|efivarfs)$"
+              mount_points_exclude = "^/(var/lib/kubelet|var/lib/containerd|run/containerd)(/|$)"
+            }
+          }
+    
+          prometheus.scrape "filesystem" {
+            targets = prometheus.exporter.unix.filesystem.targets
+            job_name = "node-metrics"
+            scrape_interval = "60s"
+            metrics_path = "/metrics"
+            forward_to = [
+              prometheus.relabel.filesystem.receiver,
+            ]
+          }
+    
+          prometheus.relabel "filesystem" {
+            rule {
+              source_labels = ["__name__"]
+              regex         = "node_filesystem_(size|avail|free)_bytes"
+              action        = "keep"
+            }
+            rule {
+              source_labels = ["mountpoint"]
+              regex         = "/boot|/boot/efi"
+              action        = "drop"
+            }
+            rule {
+              target_label = "job"
+              replacement  = "node-metrics"
+            }
+    
+            rule {
+              target_label = "cluster"
+              replacement  = "${Cluster_NAME}"
+            }
+    
+            rule {
+              target_label = "region"
+              replacement  = "${Cluster_REGION}"
+            }
+    
+            rule {
+              target_label = "node"
+              replacement  = env("HOSTNAME")
+            }
+    
+            forward_to = [
+              prometheus.remote_write.mimir.receiver,
+            ]
+          }
+    
+          prometheus.remote_write "mimir" {
+            endpoint {
+              url = "https://${Cluster_FQDN}:8002/api/v1/push"
+              tls_config {
+                ca_file   = "/etc/alloy/clientcerts/ca.crt"
+                cert_file = "/etc/alloy/clientcerts/tls.crt"
+                key_file  = "/etc/alloy/clientcerts/tls.key"
+    
+                insecure_skip_verify = false
+              }
+            }
+          }
+    
+          discovery.relabel "logging_pods" {
+            targets = discovery.kubelet.all_pods.targets
+    
+            // Keep only pods with label: logging.kubehub.io/enabled
+            rule {
+              source_labels = ["__meta_kubernetes_pod_annotation_logging_kubehub_io_enabled"]
+              regex         = "true"
+              action        = "keep"
+            }
+          }
+    
+          discovery.relabel "logging_pods_relabled" {
+            targets = discovery.relabel.logging_pods.output
+            rule {
+              action = "replace"
+    
+              source_labels = [
+                "__meta_kubernetes_namespace",
+                "__meta_kubernetes_pod_name",
+                "__meta_kubernetes_pod_uid",
+                "__meta_kubernetes_pod_container_name",
+              ]
+              separator = ";"
+              regex     = "^([^;]+);([^;]+);([^;]+);([^;]+)$"
+              target_label = "__path__"
+              replacement = "/var/log/pods/$${1}_$${2}_$3/$4/*.log"
+            }
+    
+            // static labels
+            rule {
+              target_label = "region"
+              replacement  = "${Cluster_REGION}"
+            }
+    
+            rule {
+              target_label = "cluster"
+              replacement  = "${Cluster_NAME}"
+            }
+    
+            // Kubernetes identity
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_namespace"]
+              target_label  = "namespace"
+            }
+    
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_pod_name"]
+              target_label  = "pod"
+            }
+    
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_pod_container_name"]
+              target_label  = "container"
+            }
+    
+            // Node
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_pod_node_name"]
+              target_label  = "node"
+            }
+    
+            // Common Kubernetes labels
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+              target_label  = "app"
+            }
+    
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_component"]
+              target_label  = "component"
+            }
+    
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_instance"]
+              target_label  = "instance"
+            }
+    
+            rule {
+              action        = "replace"
+              source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_managed_by"]
+              target_label  = "managed_by"
+            }
+          }
+    
+          loki.source.file "pod_logs" {
+            targets    = discovery.relabel.logging_pods_relabled.output
+            forward_to = [loki.process.pod_logs_process.receiver]
+            file_match {
+              enabled = true
+              sync_period = "10s"
+            }
+          }
+    
+          loki.process "pod_logs_process" {
+            stage.cri {}
+            stage.label_drop {
+              values = [
+                "filename",
+              ]
+            }
+            stage.static_labels {
+              values = {
+                job = "pod-logs",
+              }
+            }
+            stage.labels {
+              values = {
+                cluster    = "",
+                namespace  = "",
+                job  = "",
+                node      = "",
+              }
+            }
+    
+            stage.structured_metadata {
+              values = {
+                region    = "",
+                pod       = "",
+                container = "",
+              }
+            }
+            forward_to = [loki.write.default.receiver]
+          }
+    
+          loki.source.journal "systemd_units" {
+            forward_to = [loki.process.systemd.receiver]
+            format_as_json = true
+            matches    = "_SYSTEMD_UNIT=kubelet.service _SYSTEMD_UNIT=containerd.service"
+            labels     = {
+              job = "systemd-logs",
+              cluster  = "${Cluster_NAME}",
+              node     = env("HOSTNAME"),
+            }
+          }
+    
+          loki.source.journal "systemd_priority" {
+            forward_to = [loki.process.systemd.receiver]
+            format_as_json = true
+            matches    = "PRIORITY=0 PRIORITY=1 PRIORITY=2 PRIORITY=3"
+            labels     = {
+              job = "systemd-logs",
+              cluster  = "${Cluster_NAME}",
+              node     = env("HOSTNAME"),
+            }
+          }
+    
+          loki.process "systemd" {
+            stage.json {
+              expressions = {
+                message       = "MESSAGE",
+                priority      = "PRIORITY",
+                unit          = "_SYSTEMD_UNIT",
+              }
+            }
+            stage.labels {
+              values = {
+                node = "",
+                cluster = "",
+                unit = "",
+                job = "",
+              }
+            }
+            stage.structured_metadata {
+              values = {
+                unit    = "",
+                priority = "",
+              }
+            }
+            stage.output {
+              source = "message"
+            }
+            forward_to = [loki.write.default.receiver]
+          }
+    
+          loki.write "default" {
+            endpoint {
+              url = "https://${Cluster_FQDN}:8004/loki/api/v1/push"
+              tls_config {
+                ca_file   = "/etc/alloy/clientcerts/ca.crt"
+                cert_file = "/etc/alloy/clientcerts/tls.crt"
+                key_file  = "/etc/alloy/clientcerts/tls.key"
+                insecure_skip_verify = false
+              }
+            }
+          }
+    
+    configMap:
+      create: true
+    
+    configReloader:
+      enabled: true
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: alloy-node-collector
+  namespace: kube-monitoring
+spec:
+  install:
+    crds: Create
+    strategy:
+      name: RetryOnFailure
+      retryInterval: 2m
+  interval: 24h
+  releaseName: alloy-node-collector
+  targetNamespace: kube-monitoring
+  chart:
+    spec:
+      chart: alloy
+      version: 1.12.1
+      sourceRef:
+        kind: HelmRepository
+        name: grafana
+        namespace: kube-monitoring
+  valuesFrom:
+    - kind: ConfigMap
+      name: alloy-node-collector-kubehub-helmvalue
