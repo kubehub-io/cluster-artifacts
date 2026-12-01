@@ -90,6 +90,7 @@ spec:
             - /usr/local/bin/kube-proxy
           args:
             - --config=/var/lib/kube-proxy/config.conf
+            - --feature-gates=${KubeProxy_FeatureGates}
           securityContext:
             privileged: true
           resources:
