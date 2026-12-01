@@ -154,6 +154,39 @@ data:
       forward_to = [prometheus.remote_write.mimir.receiver]
     }
 
+    prometheus.scrape "kube_apiserver" {
+      targets = [
+        { 
+          "__address__" = "{{.cluster.public_dns}}:6443", 
+          "cluster" = "{{ .cluster.name }}", 
+          region  = "{{ .cluster.region }}",
+        },
+      ]
+
+      scrape_interval = "15s"
+      scrape_timeout  = "10s"
+      metrics_path    = "/metrics"
+      scheme          = "https"
+      job_name        = "apiserver-metrics"
+      bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+      tls_config {
+        ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+      }
+
+      forward_to = [prometheus.relabel.kube_apiserver_filter.receiver]
+    }
+
+    prometheus.relabel "kube_apiserver_filter" {
+      rule {
+        source_labels = ["__name__"]
+        regex = "^(apiserver_request_total|apiserver_request_duration_seconds_(bucket|sum|count)|apiserver_request_sli_duration_seconds_(bucket|sum|count)|apiserver_current_inflight_requests|apiserver_current_inqueue_requests|apiserver_longrunning_requests|apiserver_watch_events_total|apiserver_admission_controller_admission_duration_seconds_(bucket|sum|count)|apiserver_admission_webhook_admission_duration_seconds_(bucket|sum|count)|apiserver_admission_step_admission_duration_seconds_(bucket|sum|count)|apiserver_storage_objects|apiserver_resource_objects|apiserver_resource_size_estimate_bytes|apiserver_storage_size_bytes|etcd_request_duration_seconds_(bucket|sum|count))$"
+        action = "keep"
+      }
+
+      forward_to = [prometheus.remote_write.mimir.receiver]
+    }
+
     prometheus.remote_write "mimir" {
       endpoint {
         url = "https://${Cluster_FQDN}:8002/api/v1/push"
