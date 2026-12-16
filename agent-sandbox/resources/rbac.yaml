@@ -1,0 +1,77 @@
+# default chat-agent permission to the cluster
+# readonly to most resources, but no secret access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: default-chat-agent-readonly
+rules:
+  # Core API resources: explicitly enumerate.
+  # Secrets are intentionally excluded.
+  - apiGroups: [""]
+    resources:
+      - pods
+      - pods/log
+      - pods/status
+      - services
+      - endpoints
+      - nodes
+      - namespaces
+      - persistentvolumes
+      - persistentvolumeclaims
+      - configmaps
+      - events
+      - replicationcontrollers
+      - resourcequotas
+      - limitranges
+      - serviceaccounts
+    verbs: ["get", "list", "watch"]
+
+  # Kubernetes built-in named API groups.
+  # Secrets are not resources in these API groups.
+  - apiGroups:
+      - apps
+      - batch
+      - autoscaling
+      - networking.k8s.io
+      - policy
+      - rbac.authorization.k8s.io
+      - storage.k8s.io
+      - apiextensions.k8s.io
+      - admissionregistration.k8s.io
+      - apiregistration.k8s.io
+      - authentication.k8s.io
+      - authorization.k8s.io
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+
+  # Platform and installed extension API groups.
+  - apiGroups:
+      - clustersettings.kubehub.io
+      - gateway.kubehub.io
+      - cert-manager.io
+      - acme.cert-manager.io
+      - helm.toolkit.fluxcd.io
+      - kustomize.toolkit.fluxcd.io
+      - source.toolkit.fluxcd.io
+      - postgresql.cnpg.io
+      - agents.x-k8s.io
+      - extensions.agents.x-k8s.io
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+---
+# allow chat-agent to use sandbox
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: chat-agent-sandbox-use
+  namespace: agent-sandbox
+rules:
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims"]
+    verbs: ["create", "get", "watch", "delete"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/portforward", "pods/exec", "pods/proxy"]
+    verbs: ["get", "create"]

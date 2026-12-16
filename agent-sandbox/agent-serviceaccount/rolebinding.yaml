@@ -1,0 +1,28 @@
+# subjects[].name is a parameter (${AGENT_SERVICEACCOUNT_NAME}),
+# substituted at apply time by the platform (Flux post-build substitution).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: default-chat-agent-readonly
+subjects:
+  - kind: ServiceAccount
+    name: ${AGENT_SERVICEACCOUNT_NAME}
+    namespace: agent-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: default-chat-agent-readonly
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: chat-agent-sandbox-use
+  namespace: agent-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: ${AGENT_SERVICEACCOUNT_NAME}
+    namespace: agent-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: chat-agent-sandbox-use

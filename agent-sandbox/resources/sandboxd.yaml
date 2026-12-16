@@ -1,0 +1,58 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: sandboxd-warmpool
+  namespace: agent-sandbox
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: sandboxd-runtime-template
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: sandboxd-runtime-template
+  namespace: agent-sandbox
+spec:
+  envVarsInjectionPolicy: Allowed
+  failedPodPolicy: Retain
+  networkPolicyManagement: Unmanaged
+  service: false
+  podTemplate:
+    spec:
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      containers:
+        - image: ghcr.io/kubehub-io/portal-sandboxd:main-20261112-6
+          imagePullPolicy: IfNotPresent
+          name: sandboxd
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+            - containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 30m
+              ephemeral-storage: 500Mi
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              ephemeral-storage: 1Gi
+              memory: 512Mi
+          volumeMounts:
+            - mountPath: /workspace
+              name: workspace
+      restartPolicy: OnFailure
+      volumes:
+        - emptyDir: {}
+          name: workspace
+  volumeClaimTemplatesPolicy: Disallowed
