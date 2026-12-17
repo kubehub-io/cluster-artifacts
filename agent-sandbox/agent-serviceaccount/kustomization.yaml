@@ -3,3 +3,33 @@ kind: Kustomization
 
 resources:
   - rolebinding.yaml
+
+# Parameter: ServiceAccount name bound by both RoleBindings below.
+# Substituted into subjects[].name at kustomize build time.
+# To bind a different SA: edit sourceValue here for standalone use, or
+# (preferred, when consumed as a base) patch it in the consuming overlay:
+#
+#   patches:
+#     - target: {kind: ClusterRoleBinding, name: default-chat-agent-readonly}
+#       patch: |-
+#         - op: replace
+#           path: /subjects/0/name
+#           value: my-agent-sa
+#     - target: {kind: RoleBinding, name: chat-agent-sandbox-use}
+#       patch: |-
+#         - op: replace
+#           path: /subjects/0/name
+#           value: my-agent-sa
+replacements:
+  - sourceValue: default-chat-agent-sa
+    targets:
+      - select:
+          kind: ClusterRoleBinding
+          name: default-chat-agent-readonly
+        fieldPaths:
+          - subjects.0.name
+      - select:
+          kind: RoleBinding
+          name: chat-agent-sandbox-use
+        fieldPaths:
+          - subjects.0.name

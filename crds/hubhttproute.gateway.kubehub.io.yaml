@@ -19,6 +19,9 @@ spec:
     - jsonPath: .status.hostname
       name: Hostname
       type: string
+    - jsonPath: .status.conditions[?(@.type=='CELValid')].status
+      name: CELValid
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -104,37 +107,297 @@ spec:
                         properties:
                           browserAuth:
                             description: |-
-                              HubHttpBrowserAuthFilter protects a browser-facing route with the KubeHub
-                              authentication service. The controller runs the OpenID Connect authorization
-                              code flow with PKCE, stores the resulting access and refresh tokens in secure
-                              cookies, and only forwards requests made by one of the allowed users.
+                              HubHttpBrowserAuthFilter protects a browser-facing route with browser
+                              authentication. The controller runs the OpenID Connect authorization code
+                              flow with PKCE, stores the resulting tokens in secure cookies, and only
+                              forwards requests whose token satisfies ClaimValidationRule.
+
+                              Issuer selects the provider. "kubehub" is the first-party provider: its
+                              endpoints, client, audience, and scopes come from the controller's own
+                              configuration, not from the route. "github" is the GitHub OAuth2 provider
+                              (not OIDC): fixed authorize/token/user endpoints, identity claims from
+                              the user profile, always a confidential client. Any other value must be
+                              the https URL of an external OpenID Connect issuer, discovered the same
+                              way JWTAuth discovers one; the route then names the client (clientID) the
+                              flow runs as. Public PKCE clients need no secret; confidential clients
+                              (for example Google or Microsoft Web registrations) reference one through
+                              clientSecretRef, never inline.
                             properties:
-                              allowedUsers:
+                              audience:
                                 description: |-
-                                  AllowedUsers are the email addresses allowed to reach the backend. A
-                                  token whose email claim is not in this list is refused with 403 after a
-                                  successful login.
+                                  Audience is the aud claim access tokens must carry. Empty means the
+                                  clientID, as does the operator-configured audience for "kubehub".
+                                  Providers such as Keycloak that issue access tokens for another
+                                  audience pass when the azp claim names this audience instead.
+                                maxLength: 128
+                                type: string
+                              authorizeParams:
+                                description: |-
+                                  AuthorizeParams are extra query parameters added to the authorization
+                                  redirect (for example Google's access_type=offline). The proxy's own
+                                  parameters (response_type, client_id, redirect_uri, scope, state,
+                                  nonce, code_challenge*) always win over entries here.
                                 items:
-                                  maxLength: 128
-                                  type: string
+                                  properties:
+                                    name:
+                                      type: string
+                                    value:
+                                      type: string
+                                  required:
+                                  - name
+                                  - value
+                                  type: object
+                                maxItems: 16
+                                type: array
+                                x-kubernetes-list-type: atomic
+                              claimValidationRule:
+                                description: |-
+                                  ClaimValidationRule is a CEL boolean expression evaluated with a
+                                  claims variable containing the validated token's claims (the access
+                                  token's, filled in from the ID token). Only requests whose token
+                                  satisfies it reach the backend; others are refused with 403. Required:
+                                  use "true" only when any authenticated user may pass. Evaluations are
+                                  bounded by a CEL cost limit; a token whose evaluation is cancelled for
+                                  cost is refused.
+                                maxLength: 4096
+                                type: string
+                              clientID:
+                                description: |-
+                                  ClientID is the public OpenID Connect client the authorization code
+                                  flow runs as. Required for an external issuer, forbidden for
+                                  "kubehub". The client must allow PKCE and must be registered with the
+                                  redirect URI https://<route-host>/__kubehub/callback.
+                                maxLength: 128
+                                pattern: ^[^\s]+$
+                                type: string
+                              clientSecretRef:
+                                description: |-
+                                  ClientSecretRef references the client secret for a confidential
+                                  external client, in a Secret in the route's namespace. The proxy reads
+                                  it when exchanging or refreshing tokens (using the provider's
+                                  advertised token endpoint auth method) and never exposes it
+                                  elsewhere. Required for "github", forbidden for "kubehub".
+                                properties:
+                                  key:
+                                    description: |-
+                                      Key is the data key holding the secret value. Empty means
+                                      "clientSecret".
+                                    maxLength: 253
+                                    pattern: ^[-._a-zA-Z0-9]+$
+                                    type: string
+                                  name:
+                                    description: Name is the Secret name.
+                                    maxLength: 253
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                                    type: string
+                                required:
+                                - name
+                                type: object
+                                x-kubernetes-validations:
+                                - message: secretRef.name is required
+                                  rule: has(self.name) && size(self.name) > 0
+                              headersToClient:
+                                description: |-
+                                  HeadersToClient adjusts the response headers sent to the client using
+                                  the validated token's claims. Headers not named here are forwarded
+                                  as-is.
+                                items:
+                                  description: |-
+                                    HubHttpHeaderDirective ensures one HTTP header is present or absent.
+                                    Ensure Present evaluates CelValue as a CEL expression and sets the header
+                                    to its result (a list result is joined with commas); a result that is
+                                    absent, null, false, or empty removes the header instead, so a directive
+                                    for an optional claim should guard with has(claims.<name>) ? ... : ”.
+                                    Ensure Absent deletes the header and takes no CelValue.
+
+                                    The CEL environment has four variables:
+                                      - claims: the validated token's claims (for BrowserAuth, the access
+                                        token's claims filled in from the ID token).
+                                      - request: the request being forwarded: method, path, host, rawQuery,
+                                        query (first values), and headers (first values, also keyed by
+                                        lower-case name).
+                                      - response: the backend response for HeadersToClient: status (also
+                                        statusCode) and headers (first values, also keyed by lower-case name).
+                                        For HeadersToServer there is no response yet, so status is 0 and
+                                        headers is empty. Bodies are never part of the context.
+                                      - token: the validated access token. Only populated for
+                                        HeadersToServer, so a route can forward it as
+                                        "'Bearer ' + token" without the proxy ever putting it in a response.
+
+                                    A CelValue that fails to compile is a configuration error; one that fails
+                                    to evaluate (for example, an unguarded missing claim) is treated as absent.
+                                    Evaluations are bounded by a CEL cost limit: one cancelled for cost blocks
+                                    the request, and every CEL failure is reported in the route's CELValid
+                                    status condition.
+                                  properties:
+                                    celValue:
+                                      description: |-
+                                        CelValue is the CEL expression producing the header value. Required
+                                        for ensure Present, empty for ensure Absent.
+                                      maxLength: 4096
+                                      type: string
+                                    ensure:
+                                      description: |-
+                                        Ensure is the required end state of the header: Present sets it from
+                                        CelValue (or removes it when the value resolves to nothing), Absent
+                                        deletes it.
+                                      enum:
+                                      - Present
+                                      - Absent
+                                      type: string
+                                    name:
+                                      description: Name is the HTTP header name to
+                                        set or remove.
+                                      maxLength: 128
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9-]+$
+                                      type: string
+                                  required:
+                                  - ensure
+                                  - name
+                                  type: object
                                   x-kubernetes-validations:
-                                  - message: must be a valid email address
-                                    rule: self.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
-                                maxItems: 100
-                                minItems: 1
+                                  - message: celValue is required when ensure is Present
+                                    rule: self.ensure == 'Absent' || (has(self.celValue)
+                                      && size(self.celValue) > 0)
+                                  - message: celValue must be empty when ensure is
+                                      Absent
+                                    rule: self.ensure == 'Present' || !has(self.celValue)
+                                      || size(self.celValue) == 0
+                                maxItems: 32
+                                type: array
+                                x-kubernetes-list-type: atomic
+                              headersToServer:
+                                description: |-
+                                  HeadersToServer adjusts the request headers sent to the backend using
+                                  the validated token's claims, for backends that trust an
+                                  authenticated-user header (such as Grafana's auth proxy) or that need
+                                  the access token forwarded. Headers not named here are forwarded
+                                  as-is.
+                                items:
+                                  description: |-
+                                    HubHttpHeaderDirective ensures one HTTP header is present or absent.
+                                    Ensure Present evaluates CelValue as a CEL expression and sets the header
+                                    to its result (a list result is joined with commas); a result that is
+                                    absent, null, false, or empty removes the header instead, so a directive
+                                    for an optional claim should guard with has(claims.<name>) ? ... : ”.
+                                    Ensure Absent deletes the header and takes no CelValue.
+
+                                    The CEL environment has four variables:
+                                      - claims: the validated token's claims (for BrowserAuth, the access
+                                        token's claims filled in from the ID token).
+                                      - request: the request being forwarded: method, path, host, rawQuery,
+                                        query (first values), and headers (first values, also keyed by
+                                        lower-case name).
+                                      - response: the backend response for HeadersToClient: status (also
+                                        statusCode) and headers (first values, also keyed by lower-case name).
+                                        For HeadersToServer there is no response yet, so status is 0 and
+                                        headers is empty. Bodies are never part of the context.
+                                      - token: the validated access token. Only populated for
+                                        HeadersToServer, so a route can forward it as
+                                        "'Bearer ' + token" without the proxy ever putting it in a response.
+
+                                    A CelValue that fails to compile is a configuration error; one that fails
+                                    to evaluate (for example, an unguarded missing claim) is treated as absent.
+                                    Evaluations are bounded by a CEL cost limit: one cancelled for cost blocks
+                                    the request, and every CEL failure is reported in the route's CELValid
+                                    status condition.
+                                  properties:
+                                    celValue:
+                                      description: |-
+                                        CelValue is the CEL expression producing the header value. Required
+                                        for ensure Present, empty for ensure Absent.
+                                      maxLength: 4096
+                                      type: string
+                                    ensure:
+                                      description: |-
+                                        Ensure is the required end state of the header: Present sets it from
+                                        CelValue (or removes it when the value resolves to nothing), Absent
+                                        deletes it.
+                                      enum:
+                                      - Present
+                                      - Absent
+                                      type: string
+                                    name:
+                                      description: Name is the HTTP header name to
+                                        set or remove.
+                                      maxLength: 128
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9-]+$
+                                      type: string
+                                  required:
+                                  - ensure
+                                  - name
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: celValue is required when ensure is Present
+                                    rule: self.ensure == 'Absent' || (has(self.celValue)
+                                      && size(self.celValue) > 0)
+                                  - message: celValue must be empty when ensure is
+                                      Absent
+                                    rule: self.ensure == 'Present' || !has(self.celValue)
+                                      || size(self.celValue) == 0
+                                maxItems: 32
+                                type: array
+                                x-kubernetes-list-type: atomic
+                              issuer:
+                                description: |-
+                                  Issuer is "kubehub" for the first-party provider configured by the
+                                  operator, "github" for the GitHub OAuth2 provider, or the https URL
+                                  of an external OpenID Connect issuer.
+                                maxLength: 253
+                                type: string
+                              scopes:
+                                description: |-
+                                  Scopes are requested from an external issuer. Empty requests
+                                  "openid profile email offline_access" (for github: "read:user
+                                  user:email offline_access", where offline_access opts into expiring
+                                  GitHub tokens with refresh). Include "offline_access" for
+                                  refresh-token sessions and any provider scope (such as "groups") that
+                                  makes the claims used below appear in the tokens.
+                                items:
+                                  maxLength: 256
+                                  pattern: ^[^\s]+$
+                                  type: string
+                                maxItems: 20
                                 type: array
                                 x-kubernetes-list-type: set
-                              provider:
-                                description: |-
-                                  Provider selects the authentication provider. kubehub is the only value
-                                  supported for now.
-                                enum:
-                                - kubehub
-                                type: string
                             required:
-                            - allowedUsers
-                            - provider
+                            - claimValidationRule
                             type: object
+                            x-kubernetes-validations:
+                            - message: 'browserAuth.issuer is required: set it to
+                                ''kubehub'' for the first-party provider or to the
+                                https URL of an external issuer'
+                              rule: has(self.issuer)
+                            - message: browserAuth.issuer must be 'kubehub', 'github',
+                                or an https URL
+                              rule: '!has(self.issuer) || self.issuer == ''kubehub''
+                                || self.issuer == ''github'' || (self.issuer.startsWith(''https://'')
+                                && size(self.issuer) > 8)'
+                            - message: browserAuth.clientSecretRef is required for
+                                the github issuer
+                              rule: '!has(self.issuer) || self.issuer != ''github''
+                                || has(self.clientSecretRef)'
+                            - message: browserAuth.audience does not apply to the
+                                github issuer
+                              rule: '!has(self.issuer) || self.issuer != ''github''
+                                || !has(self.audience)'
+                            - message: browserAuth.clientID is required for an external
+                                issuer
+                              rule: (!has(self.issuer) || self.issuer == 'kubehub')
+                                || has(self.clientID)
+                            - message: browserAuth.clientID, audience, scopes, clientSecretRef,
+                                and authorizeParams apply only to an external issuer;
+                                the first-party provider is configured by the operator
+                              rule: (!has(self.issuer) || self.issuer != 'kubehub')
+                                || (!has(self.clientID) && !has(self.audience) &&
+                                !has(self.scopes) && !has(self.clientSecretRef) &&
+                                !has(self.authorizeParams))
+                            - message: browserAuth.claimValidationRule is required
+                              rule: has(self.claimValidationRule) && size(self.claimValidationRule)
+                                > 0
                           jwtAuth:
                             description: |-
                               HubHttpJWTAuthFilter is intentionally smaller than the Kubernetes
@@ -144,7 +407,155 @@ spec:
                               audience:
                                 type: string
                               claimValidationRule:
+                                description: |-
+                                  ClaimValidationRule is a CEL boolean expression evaluated with a
+                                  claims variable containing the token claims. Evaluations are bounded
+                                  by a CEL cost limit; a token whose evaluation is cancelled for cost
+                                  is rejected.
+                                maxLength: 4096
                                 type: string
+                              headersToClient:
+                                description: |-
+                                  HeadersToClient adjusts the response headers sent to the client using
+                                  the validated token's claims. Headers not named here are forwarded
+                                  as-is.
+                                items:
+                                  description: |-
+                                    HubHttpHeaderDirective ensures one HTTP header is present or absent.
+                                    Ensure Present evaluates CelValue as a CEL expression and sets the header
+                                    to its result (a list result is joined with commas); a result that is
+                                    absent, null, false, or empty removes the header instead, so a directive
+                                    for an optional claim should guard with has(claims.<name>) ? ... : ”.
+                                    Ensure Absent deletes the header and takes no CelValue.
+
+                                    The CEL environment has four variables:
+                                      - claims: the validated token's claims (for BrowserAuth, the access
+                                        token's claims filled in from the ID token).
+                                      - request: the request being forwarded: method, path, host, rawQuery,
+                                        query (first values), and headers (first values, also keyed by
+                                        lower-case name).
+                                      - response: the backend response for HeadersToClient: status (also
+                                        statusCode) and headers (first values, also keyed by lower-case name).
+                                        For HeadersToServer there is no response yet, so status is 0 and
+                                        headers is empty. Bodies are never part of the context.
+                                      - token: the validated access token. Only populated for
+                                        HeadersToServer, so a route can forward it as
+                                        "'Bearer ' + token" without the proxy ever putting it in a response.
+
+                                    A CelValue that fails to compile is a configuration error; one that fails
+                                    to evaluate (for example, an unguarded missing claim) is treated as absent.
+                                    Evaluations are bounded by a CEL cost limit: one cancelled for cost blocks
+                                    the request, and every CEL failure is reported in the route's CELValid
+                                    status condition.
+                                  properties:
+                                    celValue:
+                                      description: |-
+                                        CelValue is the CEL expression producing the header value. Required
+                                        for ensure Present, empty for ensure Absent.
+                                      maxLength: 4096
+                                      type: string
+                                    ensure:
+                                      description: |-
+                                        Ensure is the required end state of the header: Present sets it from
+                                        CelValue (or removes it when the value resolves to nothing), Absent
+                                        deletes it.
+                                      enum:
+                                      - Present
+                                      - Absent
+                                      type: string
+                                    name:
+                                      description: Name is the HTTP header name to
+                                        set or remove.
+                                      maxLength: 128
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9-]+$
+                                      type: string
+                                  required:
+                                  - ensure
+                                  - name
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: celValue is required when ensure is Present
+                                    rule: self.ensure == 'Absent' || (has(self.celValue)
+                                      && size(self.celValue) > 0)
+                                  - message: celValue must be empty when ensure is
+                                      Absent
+                                    rule: self.ensure == 'Present' || !has(self.celValue)
+                                      || size(self.celValue) == 0
+                                maxItems: 32
+                                type: array
+                                x-kubernetes-list-type: atomic
+                              headersToServer:
+                                description: |-
+                                  HeadersToServer adjusts the request headers sent to the backend using
+                                  the validated token's claims. Headers not named here are forwarded
+                                  as-is.
+                                items:
+                                  description: |-
+                                    HubHttpHeaderDirective ensures one HTTP header is present or absent.
+                                    Ensure Present evaluates CelValue as a CEL expression and sets the header
+                                    to its result (a list result is joined with commas); a result that is
+                                    absent, null, false, or empty removes the header instead, so a directive
+                                    for an optional claim should guard with has(claims.<name>) ? ... : ”.
+                                    Ensure Absent deletes the header and takes no CelValue.
+
+                                    The CEL environment has four variables:
+                                      - claims: the validated token's claims (for BrowserAuth, the access
+                                        token's claims filled in from the ID token).
+                                      - request: the request being forwarded: method, path, host, rawQuery,
+                                        query (first values), and headers (first values, also keyed by
+                                        lower-case name).
+                                      - response: the backend response for HeadersToClient: status (also
+                                        statusCode) and headers (first values, also keyed by lower-case name).
+                                        For HeadersToServer there is no response yet, so status is 0 and
+                                        headers is empty. Bodies are never part of the context.
+                                      - token: the validated access token. Only populated for
+                                        HeadersToServer, so a route can forward it as
+                                        "'Bearer ' + token" without the proxy ever putting it in a response.
+
+                                    A CelValue that fails to compile is a configuration error; one that fails
+                                    to evaluate (for example, an unguarded missing claim) is treated as absent.
+                                    Evaluations are bounded by a CEL cost limit: one cancelled for cost blocks
+                                    the request, and every CEL failure is reported in the route's CELValid
+                                    status condition.
+                                  properties:
+                                    celValue:
+                                      description: |-
+                                        CelValue is the CEL expression producing the header value. Required
+                                        for ensure Present, empty for ensure Absent.
+                                      maxLength: 4096
+                                      type: string
+                                    ensure:
+                                      description: |-
+                                        Ensure is the required end state of the header: Present sets it from
+                                        CelValue (or removes it when the value resolves to nothing), Absent
+                                        deletes it.
+                                      enum:
+                                      - Present
+                                      - Absent
+                                      type: string
+                                    name:
+                                      description: Name is the HTTP header name to
+                                        set or remove.
+                                      maxLength: 128
+                                      minLength: 1
+                                      pattern: ^[A-Za-z0-9-]+$
+                                      type: string
+                                  required:
+                                  - ensure
+                                  - name
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: celValue is required when ensure is Present
+                                    rule: self.ensure == 'Absent' || (has(self.celValue)
+                                      && size(self.celValue) > 0)
+                                  - message: celValue must be empty when ensure is
+                                      Absent
+                                    rule: self.ensure == 'Present' || !has(self.celValue)
+                                      || size(self.celValue) == 0
+                                maxItems: 32
+                                type: array
+                                x-kubernetes-list-type: atomic
                               issuerUrl:
                                 type: string
                             required:
